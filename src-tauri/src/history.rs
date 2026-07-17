@@ -1,6 +1,7 @@
 use crate::config::ProviderProfile;
 use crate::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ pub struct HistoryItem {
 fn upsert(mut items: Vec<HistoryItem>, item: HistoryItem) -> Vec<HistoryItem> {
     items.retain(|existing| !(existing.name == item.name && existing.base_url == item.base_url));
     items.push(item);
-    items.sort_by(|left, right| right.last_used.cmp(&left.last_used));
+    items.sort_by_key(|item| Reverse(item.last_used));
     items.truncate(MAX_HISTORY);
     items
 }
