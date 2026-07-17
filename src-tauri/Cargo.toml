@@ -15,14 +15,18 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 dirs = "6"
+rusqlite = { version = "0.37", features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tempfile = "3"
 thiserror = "2"
 toml_edit = "0.23"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
@@ -32,9 +36,6 @@ keyring = { version = "3.6.3", default-features = false, features = ["windows-na
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 strip = true
