@@ -1,4 +1,5 @@
 mod config;
+mod history;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
