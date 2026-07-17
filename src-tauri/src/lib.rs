@@ -74,12 +74,18 @@ fn delete_profile(id: String, app: AppHandle) -> CommandResult<()> {
 
 #[tauri::command]
 fn apply_config(profile: ProviderProfile, app: AppHandle) -> CommandResult<ApplyResult> {
-    let profile = command(ProviderProfile::new(
+    let home = command(config::codex_home())?;
+    let active_provider_id = config::read_current(&home)
+        .ok()
+        .map(|current| current.provider_id);
+    let mut profile = command(ProviderProfile::new(
         &profile.name,
         &profile.base_url,
         &profile.api_key,
     ))?;
-    let home = command(config::codex_home())?;
+    if let Some(provider_id) = active_provider_id {
+        profile.provider_id = provider_id;
+    }
     command(config::apply_profile(&home, &profile))?;
     let history_result =
         app_data_dir(&app).and_then(|path| command(history::save(&path, &profile)));

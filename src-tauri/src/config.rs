@@ -91,7 +91,12 @@ pub fn read_current(home: &Path) -> AppResult<ProviderProfile> {
 }
 
 pub fn apply_profile(home: &Path, profile: &ProviderProfile) -> AppResult<()> {
-    let validated = ProviderProfile::new(&profile.name, &profile.base_url, &profile.api_key)?;
+    let mut validated = ProviderProfile::new(&profile.name, &profile.base_url, &profile.api_key)?;
+    let provider_id = profile.provider_id.trim();
+    if provider_id.is_empty() {
+        return Err(AppError::Message("Provider ID 不能为空".into()));
+    }
+    validated.provider_id = provider_id.into();
     fs::create_dir_all(home)?;
 
     let auth_path = home.join("auth.json");
@@ -266,6 +271,20 @@ requires_openai_auth = true
         assert!(text.contains("model = \"gpt-5.6-sol\""));
         assert!(text.contains("# keep this comment"));
         assert_eq!(read_current(&home).unwrap(), next);
+    }
+
+    #[test]
+    fn applying_profile_can_reuse_active_provider_id() {
+        let (_temp, home) = fixture_home();
+        let mut next = ProviderProfile::new("New Vendor", "https://new.test/v1", "sk-new").unwrap();
+        next.provider_id = "acme".into();
+
+        apply_profile(&home, &next).unwrap();
+
+        assert_eq!(read_current(&home).unwrap(), next);
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(config.contains("model_provider = \"acme\""));
+        assert!(!config.contains("model_provider = \"new-vendor\""));
     }
 
     #[test]
