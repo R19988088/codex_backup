@@ -27,6 +27,13 @@ npm run tauri build
 
 安装包输出到 `src-tauri/target/release/bundle/`。
 
+GitHub Actions 同时生成：
+
+- `Codex-Bridge-macOS-universal.dmg`：支持 Apple Silicon 和 Intel Mac。
+- `Codex-Bridge-Windows-x64-portable.zip`：解压后直接运行，不写入安装目录。Windows 需要系统 WebView2 运行时。
+
+可以在 Actions 页面手动运行 `Build desktop packages`，也会在推送到 `main` 或 `feature/**` 分支时自动构建。
+
 ## 迁移规则
 
 `.codexbridge` 是轻量迁移包，包含规则、技能、自动化、记忆和非供应商设置。导出会排除：

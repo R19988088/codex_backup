@@ -1,0 +1,90 @@
+name: Build desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - "feature/**"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS universal DMG
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: macos-universal
+
+      - run: npm ci
+
+      - name: Build universal app
+        run: npm run tauri build -- --target universal-apple-darwin --bundles app
+
+      - name: Create DMG
+        shell: bash
+        run: |
+          APP="src-tauri/target/universal-apple-darwin/release/bundle/macos/Codex Bridge.app"
+          STAGE="$RUNNER_TEMP/codex-bridge-dmg"
+          codesign --force --deep --sign - --timestamp=none "$APP"
+          mkdir -p "$STAGE"
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Codex Bridge" -srcfolder "$STAGE" -ov -format UDZO "Codex-Bridge-macOS-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Codex-Bridge-macOS-universal
+          path: Codex-Bridge-macOS-universal.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 portable ZIP
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: windows-x64
+
+      - run: npm ci
+
+      - name: Build portable executable
+        run: npm run tauri build -- --no-bundle
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path portable
+          Copy-Item "src-tauri/target/release/codex-bridge.exe" "portable/Codex Bridge.exe"
+          Compress-Archive -Path "portable/*" -DestinationPath "Codex-Bridge-Windows-x64-portable.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Codex-Bridge-Windows-x64-portable
+          path: Codex-Bridge-Windows-x64-portable.zip
+          if-no-files-found: error
