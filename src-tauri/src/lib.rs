@@ -1,6 +1,6 @@
-mod config;
+pub mod config;
 mod history;
-mod migration;
+pub mod migration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {

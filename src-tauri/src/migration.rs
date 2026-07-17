@@ -4,6 +4,8 @@ use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +46,22 @@ pub struct Progress {
     pub total: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportMode {
+    Merge,
+    Replace,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub imported: u64,
+    pub skipped: u64,
+    pub conflicts: Vec<String>,
+    pub backup_path: Option<PathBuf>,
+}
+
 const EXPORT_DIRECTORIES: &[&str] = &[
     "rules",
     "skills",
@@ -55,7 +73,12 @@ const EXPORT_DIRECTORIES: &[&str] = &[
     "ambient-suggestions",
 ];
 
-const EXPORT_FILES: &[&str] = &["AGENTS.md", "session_index.jsonl", "config.toml"];
+const EXPORT_FILES: &[&str] = &[
+    "AGENTS.md",
+    "session_index.jsonl",
+    "config.toml",
+    ".codex-global-state.json",
+];
 
 fn export_candidates(home: &Path) -> AppResult<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -175,6 +198,8 @@ pub fn export_bundle(
                 write_sanitized_jsonl(&source, &mut archive, &profile.provider_id)?
             } else if archive_path == "config.toml" {
                 write_sanitized_config(&source, &mut archive)?
+            } else if archive_path == ".codex-global-state.json" {
+                write_sanitized_global_state(&source, &mut archive)?
             } else {
                 write_raw(&source, &mut archive)?
             };
@@ -333,6 +358,44 @@ fn sensitive_key(key: &str) -> bool {
         .any(|needle| key.contains(needle))
 }
 
+fn write_sanitized_global_state(
+    source: &Path,
+    output: &mut impl Write,
+) -> AppResult<(u64, String)> {
+    let sanitized = sanitize_global_state_text(&fs::read_to_string(source)?)?;
+    let bytes = sanitized.into_bytes();
+    output.write_all(&bytes)?;
+    Ok((bytes.len() as u64, sha256(&bytes)))
+}
+
+fn sanitize_global_state_text(text: &str) -> AppResult<String> {
+    const ALLOWED: &[&str] = &[
+        "active-workspace-roots",
+        "appearanceLightChromeTheme",
+        "electron-saved-workspace-roots",
+        "electron-workspace-root-labels",
+        "local-projects",
+        "pinned-project-ids",
+        "pinned-thread-ids",
+        "project-order",
+        "selected-project",
+        "thread-project-assignments",
+    ];
+    let source: Value = serde_json::from_str(text)
+        .map_err(|error| AppError::Message(format!("全局状态 JSON 格式错误: {error}")))?;
+    let source = source
+        .as_object()
+        .ok_or_else(|| AppError::Message("全局状态 JSON 根节点必须是对象".into()))?;
+    let mut sanitized = serde_json::Map::new();
+    for key in ALLOWED {
+        if let Some(value) = source.get(*key) {
+            sanitized.insert((*key).into(), value.clone());
+        }
+    }
+    serde_json::to_string_pretty(&Value::Object(sanitized))
+        .map_err(|error| AppError::Message(format!("无法生成全局状态 JSON: {error}")))
+}
+
 fn snapshot_database(
     source: &Path,
     destination: &Path,
@@ -387,6 +450,37 @@ fn verify_bundle(path: &Path) -> AppResult<Manifest> {
     if manifest.format_version != FORMAT_VERSION {
         return Err(AppError::Message("不支持的迁移包版本".into()));
     }
+    let expected: HashSet<&str> = manifest
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    if expected.len() != manifest.files.len() {
+        return Err(AppError::Message("迁移清单包含重复路径".into()));
+    }
+    let mut found = HashSet::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(zip_error)?;
+        let name = entry.name().to_owned();
+        if name == "manifest.json" {
+            continue;
+        }
+        ensure_safe_archive_path(&name)?;
+        if !expected.contains(name.as_str()) || !found.insert(name.clone()) {
+            return Err(AppError::Message(format!(
+                "迁移包包含未声明或重复文件: {name}"
+            )));
+        }
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(AppError::Message(format!("迁移包不允许符号链接: {name}")));
+        }
+    }
+    if found.len() != expected.len() {
+        return Err(AppError::Message("迁移包缺少清单文件".into()));
+    }
     for expected in &manifest.files {
         let mut entry = archive.by_name(&expected.path).map_err(zip_error)?;
         let mut hasher = Sha256::new();
@@ -399,6 +493,568 @@ fn verify_bundle(path: &Path) -> AppResult<Manifest> {
         }
     }
     Ok(manifest)
+}
+
+fn validate_bundle(path: &Path) -> AppResult<Manifest> {
+    verify_bundle(path)
+}
+
+fn ensure_safe_archive_path(path: &str) -> AppResult<()> {
+    if path.is_empty() || path.contains(['\\', '\0']) {
+        return Err(AppError::Message(format!("迁移包路径无效: {path}")));
+    }
+    let mut components = Path::new(path).components();
+    if !components.all(|component| matches!(component, std::path::Component::Normal(_))) {
+        return Err(AppError::Message(format!("迁移包路径无效: {path}")));
+    }
+    Ok(())
+}
+
+pub fn import_bundle(
+    bundle: &Path,
+    home: &Path,
+    mode: ImportMode,
+    active: &ProviderProfile,
+    progress: impl Fn(Progress),
+) -> AppResult<ImportReport> {
+    let manifest = validate_bundle(bundle)?;
+    let parent = home
+        .parent()
+        .ok_or_else(|| AppError::Message("CODEX_HOME 缺少父目录".into()))?;
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    extract_verified(bundle, staging.path(), &manifest, active, &progress)?;
+    match mode {
+        ImportMode::Merge => merge_import(staging.path(), home, &manifest, progress),
+        ImportMode::Replace => replace_import(staging.path(), home, &manifest, active, progress),
+    }
+}
+
+fn extract_verified(
+    bundle: &Path,
+    staging: &Path,
+    manifest: &Manifest,
+    active: &ProviderProfile,
+    progress: &impl Fn(Progress),
+) -> AppResult<()> {
+    let mut archive = ZipArchive::new(fs::File::open(bundle)?).map_err(zip_error)?;
+    let total = manifest.files.iter().map(|file| file.size).sum();
+    let mut completed = 0;
+    for expected in &manifest.files {
+        ensure_safe_archive_path(&expected.path)?;
+        let destination = staging.join(&expected.path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let entry = archive.by_name(&expected.path).map_err(zip_error)?;
+        if expected.path.ends_with(".jsonl") {
+            write_remapped_jsonl(entry, &destination, &active.provider_id)?;
+        } else {
+            let mut output = fs::File::create(&destination)?;
+            std::io::copy(&mut BufReader::new(entry), &mut output)?;
+        }
+        if expected.path.ends_with(".sqlite")
+            && Path::new(&expected.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("state_"))
+        {
+            remap_database_provider(&destination, &active.provider_id)?;
+        }
+        completed += expected.size;
+        progress(Progress {
+            stage: "正在验证并解包".into(),
+            completed,
+            total,
+        });
+    }
+    Ok(())
+}
+
+fn write_remapped_jsonl(input: impl Read, destination: &Path, provider_id: &str) -> AppResult<()> {
+    let input = BufReader::new(input);
+    let mut output = fs::File::create(destination)?;
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            output.write_all(b"\n")?;
+            continue;
+        }
+        let mut value: Value = serde_json::from_str(&line)
+            .map_err(|error| AppError::Message(format!("任务记录 JSON 格式错误: {error}")))?;
+        replace_provider_placeholder(&mut value, provider_id);
+        serde_json::to_writer(&mut output, &value)
+            .map_err(|error| AppError::Message(format!("无法生成任务记录: {error}")))?;
+        output.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn replace_provider_placeholder(value: &mut Value, provider_id: &str) {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if matches!(key.as_str(), "model_provider" | "model_provider_id")
+                    && child.as_str() == Some(PROVIDER_PLACEHOLDER)
+                {
+                    *child = Value::String(provider_id.into());
+                } else {
+                    replace_provider_placeholder(child, provider_id);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                replace_provider_placeholder(child, provider_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remap_database_provider(path: &Path, provider_id: &str) -> AppResult<()> {
+    let connection = Connection::open(path).map_err(sqlite_error)?;
+    if table_exists(&connection, "threads")? {
+        connection
+            .execute(
+                "UPDATE threads SET model_provider = ?1 WHERE model_provider = ?2",
+                (provider_id, PROVIDER_PLACEHOLDER),
+            )
+            .map_err(sqlite_error)?;
+    }
+    Ok(())
+}
+
+fn merge_import(
+    staging: &Path,
+    home: &Path,
+    manifest: &Manifest,
+    progress: impl Fn(Progress),
+) -> AppResult<ImportReport> {
+    fs::create_dir_all(home)?;
+    let mut report = ImportReport::default();
+    let total = manifest.files.len() as u64;
+    let conflict_root = home.join("codex-bridge-conflicts").join(timestamp());
+    for (index, entry) in manifest.files.iter().enumerate() {
+        let source = staging.join(&entry.path);
+        let target = home.join(&entry.path);
+        if entry.path == "config.toml" {
+            merge_config(&source, &target)?;
+            report.imported += 1;
+        } else if entry.path == "session_index.jsonl" {
+            merge_session_index(&source, &target)?;
+            report.imported += 1;
+        } else if entry.path.ends_with(".sqlite") {
+            merge_database(&source, &target)?;
+            report.imported += 1;
+        } else if !target.exists() {
+            copy_file(&source, &target)?;
+            report.imported += 1;
+        } else if files_equal(&source, &target)? {
+            report.skipped += 1;
+        } else {
+            let conflict = conflict_root.join(&entry.path);
+            copy_file(&source, &conflict)?;
+            report.conflicts.push(entry.path.clone());
+        }
+        progress(Progress {
+            stage: "正在合并".into(),
+            completed: index as u64 + 1,
+            total,
+        });
+    }
+    Ok(report)
+}
+
+fn replace_import(
+    staging: &Path,
+    home: &Path,
+    manifest: &Manifest,
+    active: &ProviderProfile,
+    progress: impl Fn(Progress),
+) -> AppResult<ImportReport> {
+    let parent = home
+        .parent()
+        .ok_or_else(|| AppError::Message("CODEX_HOME 缺少父目录".into()))?;
+    let backup_dir = parent.join("codex-bridge-backups");
+    fs::create_dir_all(&backup_dir)?;
+    let backup = backup_dir.join(format!("codex-backup-{}.codexbridge", timestamp()));
+    export_bundle(home, &backup, active, |_| {})?;
+    prepare_replacement_config(&staging.join("config.toml"), &home.join("config.toml"))?;
+
+    swap_staged_roots_with(staging, home, install_staged_roots)?;
+    progress(Progress {
+        stage: "替换完成".into(),
+        completed: manifest.files.len() as u64,
+        total: manifest.files.len() as u64,
+    });
+    Ok(ImportReport {
+        imported: manifest.files.len() as u64,
+        backup_path: Some(backup),
+        ..ImportReport::default()
+    })
+}
+
+fn swap_staged_roots_with(
+    staging: &Path,
+    home: &Path,
+    install: impl FnOnce(&Path, &Path) -> AppResult<()>,
+) -> AppResult<()> {
+    let parent = home
+        .parent()
+        .ok_or_else(|| AppError::Message("CODEX_HOME 缺少父目录".into()))?;
+    let rollback = tempfile::tempdir_in(parent)?;
+    let roots = current_export_roots(home)?;
+    for name in &roots {
+        let source = home.join(name);
+        let destination = rollback.path().join(name);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(source, destination)?;
+    }
+    if let Err(error) = install(staging, home) {
+        let _ = remove_export_roots(home);
+        restore_roots(rollback.path(), home)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn prepare_replacement_config(imported: &Path, current: &Path) -> AppResult<()> {
+    let mut imported_document = if imported.exists() {
+        fs::read_to_string(imported)?
+            .parse::<DocumentMut>()
+            .map_err(|error| AppError::Message(format!("导入 config.toml 格式错误: {error}")))?
+    } else {
+        DocumentMut::new()
+    };
+    let current_document = fs::read_to_string(current)?
+        .parse::<DocumentMut>()
+        .map_err(|error| AppError::Message(format!("当前 config.toml 格式错误: {error}")))?;
+    for key in ["model_provider", "model_providers"] {
+        if let Some(value) = current_document.get(key) {
+            imported_document.insert(key, value.clone());
+        }
+    }
+    atomic_write(imported, imported_document.to_string().as_bytes())
+}
+
+fn current_export_roots(home: &Path) -> AppResult<BTreeSet<String>> {
+    let mut roots = BTreeSet::new();
+    for path in export_candidates(home)? {
+        let relative = path
+            .strip_prefix(home)
+            .map_err(|_| AppError::Message("工作数据路径无效".into()))?;
+        if let Some(root) = relative.components().next()
+            && let std::path::Component::Normal(name) = root
+        {
+            roots.insert(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(roots)
+}
+
+fn install_staged_roots(staging: &Path, home: &Path) -> AppResult<()> {
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        fs::rename(entry.path(), home.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn remove_export_roots(home: &Path) -> AppResult<()> {
+    for root in current_export_roots(home)? {
+        remove_path(&home.join(root))?;
+    }
+    Ok(())
+}
+
+fn restore_roots(rollback: &Path, home: &Path) -> AppResult<()> {
+    for entry in fs::read_dir(rollback)? {
+        let entry = entry?;
+        fs::rename(entry.path(), home.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn remove_path(path: &Path) -> AppResult<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)?;
+    } else if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn merge_config(imported: &Path, current: &Path) -> AppResult<()> {
+    if !current.exists() {
+        return copy_file(imported, current);
+    }
+    let mut current_document = fs::read_to_string(current)?
+        .parse::<DocumentMut>()
+        .map_err(|error| AppError::Message(format!("当前 config.toml 格式错误: {error}")))?;
+    let imported_document = fs::read_to_string(imported)?
+        .parse::<DocumentMut>()
+        .map_err(|error| AppError::Message(format!("导入 config.toml 格式错误: {error}")))?;
+    merge_missing_table(
+        current_document.as_table_mut(),
+        imported_document.as_table(),
+    );
+    atomic_write(current, current_document.to_string().as_bytes())
+}
+
+fn merge_missing_table(current: &mut Table, imported: &Table) {
+    for (key, imported_item) in imported {
+        if !current.contains_key(key) {
+            current.insert(key, imported_item.clone());
+            continue;
+        }
+        if let (Some(current_table), Some(imported_table)) = (
+            current.get_mut(key).and_then(Item::as_table_mut),
+            imported_item.as_table(),
+        ) {
+            merge_missing_table(current_table, imported_table);
+        }
+    }
+}
+
+fn merge_session_index(imported: &Path, current: &Path) -> AppResult<()> {
+    let mut entries = if current.exists() {
+        read_index(current)?
+    } else {
+        BTreeMap::new()
+    };
+    for (id, imported_entry) in read_index(imported)? {
+        let replace = entries
+            .get(&id)
+            .map(|current_entry| updated_at(&imported_entry) > updated_at(current_entry))
+            .unwrap_or(true);
+        if replace {
+            entries.insert(id, imported_entry);
+        }
+    }
+    let mut bytes = Vec::new();
+    for value in entries.values() {
+        serde_json::to_writer(&mut bytes, value)
+            .map_err(|error| AppError::Message(format!("无法生成任务索引: {error}")))?;
+        bytes.push(b'\n');
+    }
+    atomic_write(current, &bytes)
+}
+
+fn read_index(path: &Path) -> AppResult<BTreeMap<String, Value>> {
+    let mut entries = BTreeMap::new();
+    for line in BufReader::new(fs::File::open(path)?).lines() {
+        let value: Value = serde_json::from_str(&line?)
+            .map_err(|error| AppError::Message(format!("任务索引格式错误: {error}")))?;
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::Message("任务索引缺少 id".into()))?;
+        entries.insert(id.into(), value);
+    }
+    Ok(entries)
+}
+
+fn updated_at(value: &Value) -> &str {
+    value
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn merge_database(imported: &Path, current: &Path) -> AppResult<()> {
+    if !current.exists() {
+        return copy_file(imported, current);
+    }
+    let connection = Connection::open(current).map_err(sqlite_error)?;
+    connection
+        .execute(
+            "ATTACH DATABASE ?1 AS imported",
+            [imported.to_string_lossy()],
+        )
+        .map_err(sqlite_error)?;
+    connection
+        .execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(sqlite_error)?;
+    let main_tables = database_tables(&connection, "main")?;
+    let imported_tables: HashSet<String> = database_tables(&connection, "imported")?
+        .into_iter()
+        .collect();
+    for table in main_tables {
+        if !imported_tables.contains(&table) || !mergeable_table(&table) {
+            continue;
+        }
+        let main_columns = table_columns(&connection, "main", &table)?;
+        let imported_columns = table_columns(&connection, "imported", &table)?;
+        if main_columns.is_empty() || main_columns != imported_columns {
+            continue;
+        }
+        let table = quote_identifier(&table);
+        let columns = main_columns
+            .iter()
+            .map(|column| quote_identifier(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        connection
+            .execute(
+                &format!(
+                    "INSERT OR IGNORE INTO main.{table} ({columns}) SELECT {columns} FROM imported.{table}"
+                ),
+                [],
+            )
+            .map_err(sqlite_error)?;
+    }
+    connection
+        .execute("DETACH DATABASE imported", [])
+        .map_err(sqlite_error)?;
+    Ok(())
+}
+
+fn database_tables(connection: &Connection, schema: &str) -> AppResult<Vec<String>> {
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT name FROM {schema}.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ))
+        .map_err(sqlite_error)?;
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .map_err(sqlite_error)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_error)
+}
+
+fn table_columns(connection: &Connection, schema: &str, table: &str) -> AppResult<Vec<String>> {
+    let mut statement = connection
+        .prepare(&format!(
+            "PRAGMA {schema}.table_info({})",
+            quote_identifier(table)
+        ))
+        .map_err(sqlite_error)?;
+    let rows = statement
+        .query_map([], |row| row.get(1))
+        .map_err(sqlite_error)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_error)
+}
+
+fn mergeable_table(table: &str) -> bool {
+    matches!(
+        table,
+        "threads"
+            | "thread_dynamic_tools"
+            | "thread_spawn_edges"
+            | "backfill_state"
+            | "agent_jobs"
+            | "agent_job_items"
+            | "thread_goals"
+            | "thread_goal_continuation_deferrals"
+            | "jobs"
+            | "stage1_outputs"
+    )
+}
+
+fn quote_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+fn copy_file(source: &Path, target: &Path) -> AppResult<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, target)?;
+    Ok(())
+}
+
+fn files_equal(left: &Path, right: &Path) -> AppResult<bool> {
+    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
+        return Ok(false);
+    }
+    Ok(file_hash(left)? == file_hash(right)?)
+}
+
+fn file_hash(path: &Path) -> AppResult<String> {
+    let mut input = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; BUFFER_SIZE];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format_hash(hasher.finalize()))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp = path.with_extension("codex-bridge.tmp");
+    fs::write(&temp, bytes)?;
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    fs::rename(temp, path)?;
+    Ok(())
+}
+
+fn timestamp() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+pub fn ensure_import_ready(bundle: &Path, home: &Path) -> AppResult<()> {
+    let system = sysinfo::System::new_all();
+    ensure_codex_stopped(
+        system
+            .processes()
+            .values()
+            .map(|process| process.name().to_string_lossy().into_owned()),
+    )?;
+    let manifest = validate_bundle(bundle)?;
+    let required = manifest
+        .files
+        .iter()
+        .map(|file| file.size)
+        .sum::<u64>()
+        .saturating_mul(2);
+    let target = home.parent().unwrap_or(home);
+    let available = fs2::available_space(target)?;
+    ensure_space(required, available)
+}
+
+fn ensure_codex_stopped(processes: impl Iterator<Item = String>) -> AppResult<()> {
+    let blocked = [
+        "codex",
+        "codex.exe",
+        "codex desktop",
+        "codex desktop.exe",
+        "chatgpt",
+        "chatgpt.exe",
+    ];
+    if let Some(process) = processes
+        .map(|process| process.to_lowercase())
+        .find(|process| blocked.contains(&process.as_str()))
+    {
+        return Err(AppError::Message(format!(
+            "请先关闭 Codex 再导入数据（检测到进程: {process}）"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_space(required: u64, available: u64) -> AppResult<()> {
+    if available < required {
+        return Err(AppError::Message(format!(
+            "磁盘空间不足：需要至少 {required} 字节，当前可用 {available} 字节"
+        )));
+    }
+    Ok(())
 }
 
 struct HashWriter<'a>(&'a mut Sha256);
@@ -459,13 +1115,15 @@ fn sqlite_error(error: rusqlite::Error) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Manifest, PROVIDER_PLACEHOLDER, export_bundle, export_candidates, sanitize_config_text,
-        sanitize_jsonl_line,
+        ImportMode, Manifest, ManifestFile, PROVIDER_PLACEHOLDER, ensure_codex_stopped,
+        ensure_space, export_bundle, export_candidates, import_bundle, sanitize_config_text,
+        sanitize_global_state_text, sanitize_jsonl_line, swap_staged_roots_with, validate_bundle,
     };
     use crate::config::read_current;
     use std::fs;
-    use std::io::Read;
-    use zip::ZipArchive;
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{ZipArchive, ZipWriter};
 
     #[test]
     fn sanitizes_provider_metadata_but_preserves_message_text() {
@@ -492,6 +1150,53 @@ SAFE_VALUE = "keep"
         assert!(!output.contains("private-password"));
         assert!(output.contains("SAFE_VALUE = \"keep\""));
         assert!(output.contains("model = \"gpt-test\""));
+    }
+
+    #[test]
+    fn global_state_keeps_workspace_data_and_drops_device_identity() {
+        let input = r#"{
+            "pinned-thread-ids":["thread-1"],
+            "thread-project-assignments":{"thread-1":"project-1"},
+            "electron-local-remote-control-installation-id":"private-device",
+            "queued-follow-ups":["transient"]
+        }"#;
+
+        let output = sanitize_global_state_text(input).unwrap();
+
+        assert!(output.contains("thread-1"));
+        assert!(output.contains("project-1"));
+        assert!(!output.contains("private-device"));
+        assert!(!output.contains("transient"));
+    }
+
+    #[test]
+    fn rejects_parent_directory_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bad.codexbridge");
+        write_test_bundle(&bundle, "../outside.txt", b"bad", None);
+
+        assert!(validate_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn rejects_hash_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bad.codexbridge");
+        write_test_bundle(&bundle, "rules/default.rules", b"data", Some("wrong"));
+
+        assert!(validate_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn blocks_import_while_codex_is_running() {
+        assert!(ensure_codex_stopped(["Finder".into(), "codex".into()].into_iter()).is_err());
+        assert!(ensure_codex_stopped(["Finder".into(), "Terminal".into()].into_iter()).is_ok());
+    }
+
+    #[test]
+    fn blocks_import_when_disk_space_is_too_small() {
+        assert!(ensure_space(101, 100).is_err());
+        assert!(ensure_space(100, 100).is_ok());
     }
 
     #[test]
@@ -607,5 +1312,173 @@ base_url = "https://old.test/v1"
             .unwrap();
         assert_eq!(provider, PROVIDER_PLACEHOLDER);
         assert_eq!(remote_rows, 0);
+    }
+
+    #[test]
+    fn merge_keeps_current_conflict_and_adds_new_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let bundle = temp.path().join("data.codexbridge");
+        create_test_home(&source, "old", "Old Vendor", "imported", "imported-thread");
+        create_test_home(&current, "new", "New Vendor", "current", "current-thread");
+        let source_profile = read_current(&source).unwrap();
+        let active_profile = read_current(&current).unwrap();
+        export_bundle(&source, &bundle, &source_profile, |_| {}).unwrap();
+
+        let report = import_bundle(
+            &bundle,
+            &current,
+            ImportMode::Merge,
+            &active_profile,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(current.join("rules/default.rules")).unwrap(),
+            "current"
+        );
+        assert!(current.join("sessions/imported-thread.jsonl").exists());
+        assert_eq!(report.conflicts.len(), 1);
+        let database = rusqlite::Connection::open(current.join("state_5.sqlite")).unwrap();
+        let thread_count: i64 = database
+            .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))
+            .unwrap();
+        let imported_provider: String = database
+            .query_row(
+                "SELECT model_provider FROM threads WHERE id='imported-thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(thread_count, 2);
+        assert_eq!(imported_provider, "new");
+        assert_eq!(read_current(&current).unwrap(), active_profile);
+    }
+
+    #[test]
+    fn replace_preserves_active_provider_and_creates_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let bundle = temp.path().join("data.codexbridge");
+        create_test_home(&source, "old", "Old Vendor", "imported", "imported-thread");
+        create_test_home(&current, "new", "New Vendor", "current", "current-thread");
+        let source_profile = read_current(&source).unwrap();
+        let active_profile = read_current(&current).unwrap();
+        export_bundle(&source, &bundle, &source_profile, |_| {}).unwrap();
+
+        let report = import_bundle(
+            &bundle,
+            &current,
+            ImportMode::Replace,
+            &active_profile,
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(report.backup_path.as_ref().unwrap().exists());
+        assert_eq!(read_current(&current).unwrap(), active_profile);
+        assert_eq!(
+            fs::read_to_string(current.join("rules/default.rules")).unwrap(),
+            "imported"
+        );
+        assert!(current.join("sessions/imported-thread.jsonl").exists());
+        assert!(!current.join("sessions/current-thread.jsonl").exists());
+        let database = rusqlite::Connection::open(current.join("state_5.sqlite")).unwrap();
+        let provider: String = database
+            .query_row("SELECT model_provider FROM threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(provider, "new");
+    }
+
+    #[test]
+    fn replace_restores_current_data_when_install_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("current");
+        let staging = temp.path().join("staging");
+        fs::create_dir_all(home.join("rules")).unwrap();
+        fs::create_dir_all(staging.join("rules")).unwrap();
+        fs::write(home.join("rules/default.rules"), "current").unwrap();
+        fs::write(staging.join("rules/default.rules"), "imported").unwrap();
+
+        let result = swap_staged_roots_with(&staging, &home, |staging, home| {
+            fs::rename(staging.join("rules"), home.join("rules")).unwrap();
+            Err(super::AppError::Message("injected failure".into()))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(home.join("rules/default.rules")).unwrap(),
+            "current"
+        );
+    }
+
+    fn write_test_bundle(path: &std::path::Path, name: &str, data: &[u8], hash: Option<&str>) {
+        let file = fs::File::create(path).unwrap();
+        let mut archive = ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        archive.start_file(name, options).unwrap();
+        archive.write_all(data).unwrap();
+        let manifest = Manifest {
+            format_version: 1,
+            created_at: "0".into(),
+            source_platform: "test".into(),
+            codex_version: None,
+            files: vec![ManifestFile {
+                path: name.into(),
+                size: data.len() as u64,
+                sha256: hash
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| super::sha256(data)),
+            }],
+        };
+        archive.start_file("manifest.json", options).unwrap();
+        serde_json::to_writer(&mut archive, &manifest).unwrap();
+        archive.finish().unwrap();
+    }
+
+    fn create_test_home(
+        home: &std::path::Path,
+        provider_id: &str,
+        provider_name: &str,
+        rule: &str,
+        thread_id: &str,
+    ) {
+        fs::create_dir_all(home.join("rules")).unwrap();
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::write(home.join("rules/default.rules"), rule).unwrap();
+        fs::write(
+            home.join("sessions").join(format!("{thread_id}.jsonl")),
+            format!(
+                "{{\"payload\":{{\"model_provider\":\"{provider_id}\",\"message\":\"{thread_id}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            home.join("auth.json"),
+            format!(r#"{{"OPENAI_API_KEY":"sk-{provider_id}"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            home.join("config.toml"),
+            format!(
+                "model_provider = \"{provider_id}\"\nmodel = \"gpt-test\"\n[model_providers.{provider_id}]\nname = \"{provider_name}\"\nbase_url = \"https://{provider_id}.test/v1\"\n"
+            ),
+        )
+        .unwrap();
+        let database = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT NOT NULL);",
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO threads VALUES (?1, ?2)",
+                (thread_id, provider_id),
+            )
+            .unwrap();
     }
 }
