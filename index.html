@@ -91,7 +91,7 @@
           <div class="section-heading data-heading">
             <div>
               <h2 id="data-title">工作数据</h2>
-              <p>迁移包不包含 Key 和供应商配置</p>
+              <p>轻量包仅包含规则、技能、自动化与记忆</p>
             </div>
           </div>
           <div class="data-actions">
@@ -113,7 +113,13 @@
         <section id="operation-panel" class="operation-panel" aria-hidden="true">
           <div class="operation-copy">
             <span id="operation-stage">正在准备</span>
-            <span id="operation-percent">0%</span>
+            <span class="operation-meta">
+              <span id="operation-percent">0%</span>
+              <button id="cancel-operation" class="cancel-button" type="button" aria-hidden="true">
+                <i data-lucide="x"></i>
+                <span>取消</span>
+              </button>
+            </span>
           </div>
           <progress id="operation-progress" value="0" max="100">0%</progress>
         </section>
@@ -129,7 +135,7 @@
       <form method="dialog">
         <span class="dialog-icon" aria-hidden="true"><i data-lucide="triangle-alert"></i></span>
         <h2 id="replace-title">替换当前工作数据？</h2>
-        <p>将先自动备份，再替换规则、任务、记忆和其他工作数据。当前 Key 与供应商配置会保留。</p>
+        <p>将先自动备份，再替换规则、技能、自动化与记忆。当前任务、Key 和供应商配置会保留。</p>
         <div class="dialog-actions">
           <button value="cancel" class="secondary-button">取消</button>
           <button value="confirm" class="danger-button">确认替换</button>

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 #[test]
-fn exported_task_continues_with_the_target_provider() {
+fn lightweight_merge_preserves_target_tasks_and_adds_memory() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     let target = temp.path().join("target");
@@ -18,12 +18,17 @@ fn exported_task_continues_with_the_target_provider() {
     export_bundle(&source, &bundle, &source_profile, |_| {}).unwrap();
     import_bundle(&bundle, &target, ImportMode::Merge, &target_profile, |_| {}).unwrap();
 
-    let session = fs::read_to_string(target.join("sessions/source-thread.jsonl")).unwrap();
+    assert!(!target.join("sessions/source-thread.jsonl").exists());
+    let session = fs::read_to_string(target.join("sessions/target-thread.jsonl")).unwrap();
     assert!(session.contains(r#""model_provider":"target""#));
+    assert_eq!(
+        fs::read_to_string(target.join("memories/source.md")).unwrap(),
+        "memory from source"
+    );
     let state = Connection::open(target.join("state_5.sqlite")).unwrap();
     let provider: String = state
         .query_row(
-            "SELECT model_provider FROM threads WHERE id='source-thread'",
+            "SELECT model_provider FROM threads WHERE id='target-thread'",
             [],
             |row| row.get(0),
         )
@@ -34,6 +39,7 @@ fn exported_task_continues_with_the_target_provider() {
 
 fn create_home(home: &Path, provider: &str, thread: &str) {
     fs::create_dir_all(home.join("sessions")).unwrap();
+    fs::create_dir_all(home.join("memories")).unwrap();
     fs::write(
         home.join("auth.json"),
         format!(r#"{{"OPENAI_API_KEY":"sk-{provider}"}}"#),
@@ -49,6 +55,11 @@ fn create_home(home: &Path, provider: &str, thread: &str) {
     fs::write(
         home.join("sessions").join(format!("{thread}.jsonl")),
         format!("{{\"payload\":{{\"model_provider\":\"{provider}\"}}}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        home.join("memories").join(format!("{provider}.md")),
+        format!("memory from {provider}"),
     )
     .unwrap();
     let state = Connection::open(home.join("state_5.sqlite")).unwrap();

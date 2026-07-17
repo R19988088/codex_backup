@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 pub const PROVIDER_PLACEHOLDER: &str = "$ACTIVE_PROVIDER";
 const FORMAT_VERSION: u32 = 1;
 const BUFFER_SIZE: usize = 128 * 1024;
+const PROGRESS_INTERVAL: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,20 +66,12 @@ pub struct ImportReport {
 const EXPORT_DIRECTORIES: &[&str] = &[
     "rules",
     "skills",
-    "sessions",
-    "archived_sessions",
-    "attachments",
     "automations",
     "memories",
     "ambient-suggestions",
 ];
 
-const EXPORT_FILES: &[&str] = &[
-    "AGENTS.md",
-    "session_index.jsonl",
-    "config.toml",
-    ".codex-global-state.json",
-];
+const EXPORT_FILES: &[&str] = &["AGENTS.md", "config.toml"];
 
 fn export_candidates(home: &Path) -> AppResult<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -99,9 +92,7 @@ fn export_candidates(home: &Path) -> AppResult<Vec<PathBuf>> {
             };
             if path.is_file()
                 && name.ends_with(".sqlite")
-                && (name.starts_with("goals_")
-                    || name.starts_with("memories_")
-                    || name.starts_with("state_"))
+                && (name.starts_with("goals_") || name.starts_with("memories_"))
             {
                 files.push(path);
             }
@@ -161,6 +152,16 @@ pub fn export_bundle(
     profile: &ProviderProfile,
     progress: impl Fn(Progress),
 ) -> AppResult<()> {
+    export_bundle_with_cancel(home, destination, profile, || false, progress)
+}
+
+pub fn export_bundle_with_cancel(
+    home: &Path,
+    destination: &Path,
+    profile: &ProviderProfile,
+    is_cancelled: impl Fn() -> bool,
+    progress: impl Fn(Progress),
+) -> AppResult<()> {
     let candidates = export_candidates(home)?;
     let total = candidates
         .iter()
@@ -175,47 +176,68 @@ pub fn export_bundle(
     let output = staging.path().join("bundle.tmp");
     let file = fs::File::create(&output)?;
     let mut archive = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(1));
     let mut manifest_files = Vec::new();
-    let mut completed = 0;
+    let mut completed: u64 = 0;
+    let mut last_reported: u64 = 0;
 
     for source in candidates {
+        check_cancelled(&is_cancelled)?;
         let relative = source
             .strip_prefix(home)
             .map_err(|_| AppError::Message("导出文件不在 CODEX_HOME 中".into()))?;
         let archive_path = archive_path(relative)?;
+        let stage = format!("正在导出 {archive_path}");
         archive
             .start_file(&archive_path, options)
             .map_err(zip_error)?;
-        let (size, sha256) =
+        let (size, sha256) = {
+            let mut on_bytes = |count: u64| -> AppResult<()> {
+                check_cancelled(&is_cancelled)?;
+                completed = completed.saturating_add(count).min(total);
+                if completed.saturating_sub(last_reported) >= PROGRESS_INTERVAL {
+                    progress(Progress {
+                        stage: stage.clone(),
+                        completed,
+                        total,
+                    });
+                    last_reported = completed;
+                }
+                Ok(())
+            };
             if source.extension().and_then(|value| value.to_str()) == Some("sqlite") {
                 let snapshot = staging
                     .path()
                     .join(format!("{}.snapshot", manifest_files.len()));
                 snapshot_database(&source, &snapshot, profile)?;
-                write_raw(&snapshot, &mut archive)?
+                check_cancelled(&is_cancelled)?;
+                write_raw(&snapshot, &mut archive, &mut on_bytes)?
             } else if archive_path.ends_with(".jsonl") {
-                write_sanitized_jsonl(&source, &mut archive, &profile.provider_id)?
+                write_sanitized_jsonl(&source, &mut archive, &profile.provider_id, &mut on_bytes)?
             } else if archive_path == "config.toml" {
-                write_sanitized_config(&source, &mut archive)?
+                write_sanitized_config(&source, &mut archive, &mut on_bytes)?
             } else if archive_path == ".codex-global-state.json" {
-                write_sanitized_global_state(&source, &mut archive)?
+                write_sanitized_global_state(&source, &mut archive, &mut on_bytes)?
             } else {
-                write_raw(&source, &mut archive)?
-            };
-        completed += fs::metadata(&source).map(|value| value.len()).unwrap_or(0);
+                write_raw(&source, &mut archive, &mut on_bytes)?
+            }
+        };
         manifest_files.push(ManifestFile {
             path: archive_path,
             size,
             sha256,
         });
+        last_reported = completed;
         progress(Progress {
-            stage: "正在导出".into(),
+            stage,
             completed,
             total,
         });
     }
 
+    check_cancelled(&is_cancelled)?;
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         created_at: SystemTime::now()
@@ -233,7 +255,9 @@ pub fn export_bundle(
     serde_json::to_writer_pretty(&mut archive, &manifest)
         .map_err(|error| AppError::Message(format!("无法生成迁移清单: {error}")))?;
     archive.finish().map_err(zip_error)?;
+    check_cancelled(&is_cancelled)?;
     verify_bundle(&output)?;
+    check_cancelled(&is_cancelled)?;
 
     if destination.exists() {
         fs::remove_file(destination)?;
@@ -247,7 +271,19 @@ pub fn export_bundle(
     Ok(())
 }
 
-fn write_raw(source: &Path, output: &mut impl Write) -> AppResult<(u64, String)> {
+fn check_cancelled(is_cancelled: &impl Fn() -> bool) -> AppResult<()> {
+    if is_cancelled() {
+        Err(AppError::Message("导出已取消".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn write_raw(
+    source: &Path,
+    output: &mut impl Write,
+    on_bytes: &mut impl FnMut(u64) -> AppResult<()>,
+) -> AppResult<(u64, String)> {
     let mut input = fs::File::open(source)?;
     let mut buffer = vec![0; BUFFER_SIZE];
     let mut hasher = Sha256::new();
@@ -260,6 +296,7 @@ fn write_raw(source: &Path, output: &mut impl Write) -> AppResult<(u64, String)>
         output.write_all(&buffer[..count])?;
         hasher.update(&buffer[..count]);
         size += count as u64;
+        on_bytes(count as u64)?;
     }
     Ok((size, format_hash(hasher.finalize())))
 }
@@ -268,12 +305,14 @@ fn write_sanitized_jsonl(
     source: &Path,
     output: &mut impl Write,
     provider_id: &str,
+    on_bytes: &mut impl FnMut(u64) -> AppResult<()>,
 ) -> AppResult<(u64, String)> {
     let input = BufReader::new(fs::File::open(source)?);
     let mut hasher = Sha256::new();
     let mut size = 0;
     for line in input.lines() {
         let line = line?;
+        let input_size = line.len() as u64 + 1;
         let sanitized = if line.trim().is_empty() {
             line
         } else {
@@ -283,14 +322,20 @@ fn write_sanitized_jsonl(
         output.write_all(&bytes)?;
         hasher.update(&bytes);
         size += bytes.len() as u64;
+        on_bytes(input_size)?;
     }
     Ok((size, format_hash(hasher.finalize())))
 }
 
-fn write_sanitized_config(source: &Path, output: &mut impl Write) -> AppResult<(u64, String)> {
+fn write_sanitized_config(
+    source: &Path,
+    output: &mut impl Write,
+    on_bytes: &mut impl FnMut(u64) -> AppResult<()>,
+) -> AppResult<(u64, String)> {
     let sanitized = sanitize_config_text(&fs::read_to_string(source)?)?;
     let bytes = sanitized.into_bytes();
     output.write_all(&bytes)?;
+    on_bytes(bytes.len() as u64)?;
     Ok((bytes.len() as u64, sha256(&bytes)))
 }
 
@@ -361,10 +406,12 @@ fn sensitive_key(key: &str) -> bool {
 fn write_sanitized_global_state(
     source: &Path,
     output: &mut impl Write,
+    on_bytes: &mut impl FnMut(u64) -> AppResult<()>,
 ) -> AppResult<(u64, String)> {
     let sanitized = sanitize_global_state_text(&fs::read_to_string(source)?)?;
     let bytes = sanitized.into_bytes();
     output.write_all(&bytes)?;
+    on_bytes(bytes.len() as u64)?;
     Ok((bytes.len() as u64, sha256(&bytes)))
 }
 
@@ -1116,10 +1163,12 @@ fn sqlite_error(error: rusqlite::Error) -> AppError {
 mod tests {
     use super::{
         ImportMode, Manifest, ManifestFile, PROVIDER_PLACEHOLDER, ensure_codex_stopped,
-        ensure_space, export_bundle, export_candidates, import_bundle, sanitize_config_text,
-        sanitize_global_state_text, sanitize_jsonl_line, swap_staged_roots_with, validate_bundle,
+        ensure_space, export_bundle, export_bundle_with_cancel, export_candidates, import_bundle,
+        sanitize_config_text, sanitize_global_state_text, sanitize_jsonl_line,
+        swap_staged_roots_with, validate_bundle,
     };
     use crate::config::read_current;
+    use std::cell::Cell;
     use std::fs;
     use std::io::{Read, Write};
     use zip::write::SimpleFileOptions;
@@ -1200,17 +1249,22 @@ SAFE_VALUE = "keep"
     }
 
     #[test]
-    fn export_candidates_exclude_credentials_logs_and_cache() {
+    fn lightweight_export_excludes_task_history_and_credentials() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         fs::create_dir(home.join("sessions")).unwrap();
         fs::create_dir(home.join("rules")).unwrap();
+        fs::create_dir(home.join("memories")).unwrap();
+        fs::create_dir(home.join("attachments")).unwrap();
         fs::create_dir(home.join("cache")).unwrap();
         fs::write(home.join("sessions/task.jsonl"), "{}").unwrap();
         fs::write(home.join("rules/default.rules"), "allow").unwrap();
+        fs::write(home.join("memories/note.md"), "remember").unwrap();
+        fs::write(home.join("attachments/image.png"), "image").unwrap();
         fs::write(home.join("cache/model.bin"), "cache").unwrap();
         fs::write(home.join("auth.json"), "secret").unwrap();
         fs::write(home.join("logs_2.sqlite"), "log").unwrap();
+        fs::write(home.join("state_5.sqlite"), "state").unwrap();
 
         let names = export_candidates(home).unwrap();
 
@@ -1225,22 +1279,60 @@ SAFE_VALUE = "keep"
                 .iter()
                 .any(|path| path.to_string_lossy().contains("cache"))
         );
-        assert!(names.iter().any(|path| path.ends_with("task.jsonl")));
+        assert!(!names.iter().any(|path| path.ends_with("task.jsonl")));
+        assert!(!names.iter().any(|path| path.ends_with("image.png")));
+        assert!(!names.iter().any(|path| path.ends_with("state_5.sqlite")));
         assert!(names.iter().any(|path| path.ends_with("default.rules")));
+        assert!(names.iter().any(|path| path.ends_with("note.md")));
     }
 
     #[test]
-    fn exported_bundle_has_manifest_and_no_configured_secret() {
+    fn cancelled_export_keeps_existing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("source");
+        let output = temp.path().join("data.codexbridge");
+        fs::create_dir_all(home.join("memories")).unwrap();
+        fs::write(home.join("memories/large.bin"), vec![7_u8; 2 * 1024 * 1024]).unwrap();
+        fs::write(&output, "existing bundle").unwrap();
+        let profile = crate::config::ProviderProfile::new(
+            "Test Vendor",
+            "https://test.example/v1",
+            "sk-test",
+        )
+        .unwrap();
+
+        let checks = Cell::new(0);
+        let error = export_bundle_with_cancel(
+            &home,
+            &output,
+            &profile,
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 4
+            },
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("取消"));
+        assert!(checks.get() >= 4);
+        assert_eq!(fs::read_to_string(output).unwrap(), "existing bundle");
+    }
+
+    #[test]
+    fn lightweight_bundle_has_manifest_and_no_configured_secret() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("source");
         let output = temp.path().join("data.codexbridge");
         fs::create_dir_all(home.join("sessions/2026/07/17")).unwrap();
+        fs::create_dir_all(home.join("memories")).unwrap();
         fs::write(
             home.join("sessions/2026/07/17/task.jsonl"),
             r#"{"payload":{"model_provider":"old","message":"keep old in message"}}
 "#,
         )
         .unwrap();
+        fs::write(home.join("memories/note.md"), "keep this memory").unwrap();
         fs::write(
             home.join("auth.json"),
             r#"{"OPENAI_API_KEY":"sk-export-secret"}"#,
@@ -1256,16 +1348,7 @@ base_url = "https://old.test/v1"
 "#,
         )
         .unwrap();
-        let database = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
-        database
-            .execute_batch(
-                "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT NOT NULL);
-                 INSERT INTO threads VALUES ('thread-1', 'old');
-                 CREATE TABLE remote_control_enrollments (id INTEGER PRIMARY KEY);
-                 INSERT INTO remote_control_enrollments VALUES (1);",
-            )
-            .unwrap();
-        drop(database);
+        fs::write(home.join("state_5.sqlite"), "task state").unwrap();
         let profile = read_current(&home).unwrap();
 
         export_bundle(&home, &output, &profile, |_| {}).unwrap();
@@ -1283,39 +1366,25 @@ base_url = "https://old.test/v1"
         assert!(config.contains("model = \"gpt-test\""));
         assert!(!config.contains("old.test"));
         assert!(!config.contains("model_providers"));
-        let mut session = String::new();
+        let paths: Vec<&str> = manifest
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert!(paths.contains(&"memories/note.md"));
+        assert!(!paths.iter().any(|path| path.starts_with("sessions/")));
+        assert!(!paths.contains(&"state_5.sqlite"));
+        let mut memory = String::new();
         archive
-            .by_name("sessions/2026/07/17/task.jsonl")
+            .by_name("memories/note.md")
             .unwrap()
-            .read_to_string(&mut session)
+            .read_to_string(&mut memory)
             .unwrap();
-        assert!(session.contains(PROVIDER_PLACEHOLDER));
-        assert!(session.contains("keep old in message"));
-        let mut state = Vec::new();
-        archive
-            .by_name("state_5.sqlite")
-            .unwrap()
-            .read_to_end(&mut state)
-            .unwrap();
-        let state_path = temp.path().join("exported-state.sqlite");
-        fs::write(&state_path, state).unwrap();
-        let state = rusqlite::Connection::open(state_path).unwrap();
-        let provider: String = state
-            .query_row("SELECT model_provider FROM threads", [], |row| row.get(0))
-            .unwrap();
-        let remote_rows: i64 = state
-            .query_row(
-                "SELECT COUNT(*) FROM remote_control_enrollments",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(provider, PROVIDER_PLACEHOLDER);
-        assert_eq!(remote_rows, 0);
+        assert_eq!(memory, "keep this memory");
     }
 
     #[test]
-    fn merge_keeps_current_conflict_and_adds_new_session() {
+    fn merge_keeps_current_conflict_and_task_history() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         let current = temp.path().join("current");
@@ -1339,21 +1408,14 @@ base_url = "https://old.test/v1"
             fs::read_to_string(current.join("rules/default.rules")).unwrap(),
             "current"
         );
-        assert!(current.join("sessions/imported-thread.jsonl").exists());
+        assert!(!current.join("sessions/imported-thread.jsonl").exists());
+        assert!(current.join("sessions/current-thread.jsonl").exists());
         assert_eq!(report.conflicts.len(), 1);
         let database = rusqlite::Connection::open(current.join("state_5.sqlite")).unwrap();
         let thread_count: i64 = database
             .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))
             .unwrap();
-        let imported_provider: String = database
-            .query_row(
-                "SELECT model_provider FROM threads WHERE id='imported-thread'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(thread_count, 2);
-        assert_eq!(imported_provider, "new");
+        assert_eq!(thread_count, 1);
         assert_eq!(read_current(&current).unwrap(), active_profile);
     }
 
@@ -1384,8 +1446,8 @@ base_url = "https://old.test/v1"
             fs::read_to_string(current.join("rules/default.rules")).unwrap(),
             "imported"
         );
-        assert!(current.join("sessions/imported-thread.jsonl").exists());
-        assert!(!current.join("sessions/current-thread.jsonl").exists());
+        assert!(!current.join("sessions/imported-thread.jsonl").exists());
+        assert!(current.join("sessions/current-thread.jsonl").exists());
         let database = rusqlite::Connection::open(current.join("state_5.sqlite")).unwrap();
         let provider: String = database
             .query_row("SELECT model_provider FROM threads", [], |row| row.get(0))

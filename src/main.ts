@@ -20,6 +20,7 @@ import {
   LoaderCircle,
   Trash2,
   TriangleAlert,
+  X,
 } from 'lucide';
 import './styles.css';
 
@@ -78,6 +79,7 @@ const icons = {
   LoaderCircle,
   Trash2,
   TriangleAlert,
+  X,
 };
 
 function element<T extends HTMLElement>(id: string): T {
@@ -101,6 +103,7 @@ const operationPanel = element<HTMLElement>('operation-panel');
 const operationStage = element<HTMLElement>('operation-stage');
 const operationPercent = element<HTMLElement>('operation-percent');
 const operationProgress = element<HTMLProgressElement>('operation-progress');
+const cancelOperationButton = element<HTMLButtonElement>('cancel-operation');
 const statusText = element<HTMLElement>('status-text');
 const replaceDialog = element<HTMLDialogElement>('replace-dialog');
 const controls = [
@@ -178,16 +181,20 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function setWorking(message: string): void {
+function setWorking(message: string, cancellable = false): void {
   operationPanel.setAttribute('aria-hidden', 'false');
   operationStage.textContent = message;
   operationPercent.textContent = '0%';
   operationProgress.value = 0;
   setState('working', message);
+  cancelOperationButton.setAttribute('aria-hidden', String(!cancellable));
+  cancelOperationButton.disabled = !cancellable;
 }
 
-function finishWorking(next: 'success' | 'error', message: string): void {
+function finishWorking(next: 'idle' | 'success' | 'error', message: string): void {
   operationPanel.setAttribute('aria-hidden', 'true');
+  cancelOperationButton.setAttribute('aria-hidden', 'true');
+  cancelOperationButton.disabled = true;
   setState(next, message);
 }
 
@@ -317,10 +324,22 @@ exportButton.addEventListener('click', async () => {
     filters: [{ name: 'Codex Bridge', extensions: ['codexbridge'] }],
   });
   if (!path) return;
-  setWorking('正在导出工作数据');
+  setWorking('正在导出轻量工作数据', true);
   try {
     const output = await invoke<string>('export_data', { path });
     finishWorking('success', `数据已导出到 ${output}`);
+  } catch (error) {
+    const message = errorMessage(error);
+    finishWorking(message.includes('取消') ? 'idle' : 'error', message);
+  }
+});
+
+cancelOperationButton.addEventListener('click', async () => {
+  cancelOperationButton.disabled = true;
+  operationStage.textContent = '正在取消导出';
+  statusText.textContent = '正在取消导出';
+  try {
+    await invoke('cancel_operation');
   } catch (error) {
     finishWorking('error', errorMessage(error));
   }

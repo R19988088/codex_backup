@@ -7,7 +7,9 @@ use history::HistoryItem;
 use migration::{ImportMode, ImportReport, Progress};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -26,6 +28,11 @@ struct ApplyResult {
     profile: ProviderProfile,
     history_saved: bool,
     warning: Option<String>,
+}
+
+#[derive(Default)]
+struct OperationState {
+    cancelled: Arc<AtomicBool>,
 }
 
 fn command<T>(result: AppResult<T>) -> CommandResult<T> {
@@ -84,20 +91,37 @@ fn apply_config(profile: ProviderProfile, app: AppHandle) -> CommandResult<Apply
 }
 
 #[tauri::command]
-async fn export_data(path: String, app: AppHandle) -> CommandResult<PathBuf> {
+async fn export_data(
+    path: String,
+    app: AppHandle,
+    state: State<'_, OperationState>,
+) -> CommandResult<PathBuf> {
     let destination = export_path(path);
     let emitted_from = app.clone();
+    let cancelled = Arc::clone(&state.cancelled);
+    cancelled.store(false, Ordering::Release);
     let result = tauri::async_runtime::spawn_blocking(move || {
         let home = config::codex_home()?;
         let profile = config::read_current(&home)?;
-        migration::export_bundle(&home, &destination, &profile, |progress: Progress| {
-            let _ = emitted_from.emit("operation-progress", progress);
-        })?;
+        migration::export_bundle_with_cancel(
+            &home,
+            &destination,
+            &profile,
+            || cancelled.load(Ordering::Acquire),
+            |progress: Progress| {
+                let _ = emitted_from.emit("operation-progress", progress);
+            },
+        )?;
         Ok::<_, AppError>(destination)
     })
     .await
     .map_err(|error| format!("导出任务异常结束: {error}"))?;
     command(result)
+}
+
+#[tauri::command]
+fn cancel_operation(state: State<'_, OperationState>) {
+    state.cancelled.store(true, Ordering::Release);
 }
 
 #[tauri::command]
@@ -124,6 +148,7 @@ async fn import_data(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(OperationState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_current_config,
@@ -132,6 +157,7 @@ pub fn run() {
             delete_profile,
             apply_config,
             export_data,
+            cancel_operation,
             import_data
         ])
         .run(tauri::generate_context!())
